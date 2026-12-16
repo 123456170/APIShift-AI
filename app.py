@@ -12,10 +12,13 @@ On first launch the app seeds a synthetic legacy repository, runs the full
 generator -> sandboxed test runner -> developer approval), and leaves the
 demo populated and interactive. No API keys, no network at run time.
 
-All governance rules are enforced in code:
+Governance rules enforced in code:
   Rule 1: patches must pass the sandbox before they can be presented for approval.
   Rule 2: developer approval is required before any (simulated) merge.
   Rule 3: rollback instructions are always generated, on every path.
+
+Storage is self-healing: an incompatible or corrupted database is backed up
+and recreated automatically; runs interrupted by a crash are cleaned up.
 """
 from __future__ import annotations
 
@@ -54,8 +57,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "1.0.1"
-PIPELINE_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
+PIPELINE_VERSION = "1.0.2"
 KB_VERSION = "2026.12"
 GENESIS = "0" * 64
 
@@ -219,10 +222,6 @@ def esc(text: Any) -> str:
     return html.escape(str(text), quote=True)
 
 
-def pct(x: float) -> str:
-    return f"{100 * x:.1f}%"
-
-
 def fmt_ms(ms: float) -> str:
     return f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.2f} s"
 
@@ -367,7 +366,7 @@ CONTRACT_META: dict[str, list[tuple[str, str, str, str, str]]] = {
 
 
 # ----------------------------------------------------------------------------
-# Infrastructure: logging, SQLite schema, dirs (cached, created once)
+# Infrastructure: logging, SQLite schema with self-heal, dirs
 # ----------------------------------------------------------------------------
 class JsonLineFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -412,10 +411,42 @@ CREATE INDEX IF NOT EXISTS ix_audit_action ON audit_log(action);
 CREATE INDEX IF NOT EXISTS ix_entities_type ON entities(type);
 """
 
+EXPECTED_COLUMNS: dict[str, list[str]] = {
+    "entities": ["id", "type", "source_ref", "payload_json", "created_at"],
+    "runs": ["run_id", "scenario", "config_hash", "dataset_hash", "started_at",
+             "finished_at", "status", "summary_json"],
+    "findings": ["id", "run_id", "stage", "severity", "confidence",
+                 "evidence_json", "file", "symbol", "status"],
+    "approvals": ["id", "finding_id", "run_id", "requested_action", "payload_json",
+                  "approver", "decision", "decided_at", "reason", "sandbox_status",
+                  "rollback_md", "merged"],
+    "audit_log": ["seq", "prev_hash", "hash", "actor", "action", "ref", "ts", "detail_json"],
+}
+
+
+def _schema_ok(conn: sqlite3.Connection) -> bool:
+    """True when every expected table exists with all expected columns."""
+    for table, cols in EXPECTED_COLUMNS.items():
+        try:
+            info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        except sqlite3.Error:
+            return False
+        have = {row[1] for row in info}
+        if not set(cols) <= have:
+            return False
+    return True
+
+
+def _fresh_db(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA_SQL)
+    return conn
+
 
 @st.cache_resource(show_spinner=False)
-def init_infra() -> dict[str, str]:
-    """Create dirs, theme file, logger and DB schema; return paths."""
+def init_infra() -> dict[str, Any]:
+    """Create dirs, theme, logger, and a verified DB; self-heal on drift/corruption."""
     Path(CONFIG["data_dir"]).mkdir(exist_ok=True)
     Path("logs").mkdir(exist_ok=True)
     Path(CONFIG["models_dir"]).mkdir(exist_ok=True)
@@ -436,10 +467,45 @@ def init_infra() -> dict[str, str]:
         ch.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
         logger.addHandler(fh)
         logger.addHandler(ch)
-    with closing(sqlite3.connect(CONFIG["db_path"])) as conn:
+
+    db_path = Path(CONFIG["db_path"])
+    recovered = False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA_SQL)
-    return {"db": CONFIG["db_path"], "log": CONFIG["log_path"]}
+        if not _schema_ok(conn):
+            raise sqlite3.OperationalError("schema drift detected")
+    except sqlite3.Error as e:
+        if conn is not None:
+            conn.close()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        backup = db_path.with_name(db_path.stem + f".bak-{stamp}.db")
+        try:
+            if db_path.exists():
+                os.replace(db_path, backup)
+            for suffix in ("-wal", "-shm"):
+                Path(str(db_path) + suffix).unlink(missing_ok=True)
+        except OSError as oe:
+            log_event("warning", f"database backup cleanup issue: {oe}")
+        conn = _fresh_db(db_path)
+        recovered = True
+        log_event("warning", f"database recovered ({e}); previous file backed up to {backup.name}")
+    try:
+        bad = [r[0] for r in conn.execute(
+            "SELECT run_id FROM runs WHERE status='running' OR summary_json='{}' "
+            "OR summary_json IS NULL").fetchall()]
+        if bad:
+            with conn:
+                for rid in bad:
+                    conn.execute("DELETE FROM findings WHERE run_id=?", (rid,))
+                    conn.execute("DELETE FROM approvals WHERE run_id=?", (rid,))
+                    conn.execute("DELETE FROM runs WHERE run_id=?", (rid,))
+            log_event("warning", f"removed {len(bad)} incomplete run(s) from an interrupted session")
+    finally:
+        conn.close()
+    return {"db": str(db_path), "log": CONFIG["log_path"], "recovered": recovered}
 
 
 def log_event(level: str, msg: str, run_id: str | None = None, **ctx: Any) -> None:
@@ -506,12 +572,15 @@ def seed_entities(dataset: dict[str, Any]) -> None:
             for f, src in dataset["files"].items():
                 ref = f"{dataset['hash']}/{f}"
                 conn.execute(
-                    "INSERT OR IGNORE INTO entities VALUES(?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO entities(id,type,source_ref,payload_json,created_at)"
+                    " VALUES(?,?,?,?,?)",
                     (sha(ref), "source_file", ref,
                      cj({"file": f, "source": src}), now_iso()))
             mref = f"{dataset['hash']}/manifest"
-            conn.execute("INSERT OR IGNORE INTO entities VALUES(?,?,?,?,?)",
-                         (sha(mref), "manifest", mref, cj(dataset["manifest"]), now_iso()))
+            conn.execute(
+                "INSERT OR IGNORE INTO entities(id,type,source_ref,payload_json,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (sha(mref), "manifest", mref, cj(dataset["manifest"]), now_iso()))
 
 
 def reset_db(role: str) -> None:
@@ -1342,8 +1411,10 @@ def run_sandbox(dataset: dict[str, Any], patches: list[dict[str, Any]],
             (Path(tmp) / p["test_file"]).write_text(p["tests_source"], encoding="utf-8")
         (Path(tmp) / "test_smoke.py").write_text(smoke, encoding="utf-8")
         (Path(tmp) / "_run_tests.py").write_text(runner, encoding="utf-8")
-        env = {"SYSTEMROOT": os.environ.get("SYSTEMROOT", ""), "TEMP": tmp, "TMP": tmp,
-               "TMPDIR": tmp}
+        env = {"SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+               "SYSTEMDRIVE": os.environ.get("SYSTEMDRIVE", ""),
+               "WINDIR": os.environ.get("WINDIR", ""),
+               "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp}
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             proc = subprocess.run(
@@ -1430,7 +1501,8 @@ def merge_patch(aid: str, role: str) -> str:
         raise GovernanceError("🛑 Rule 3 — Rollback required: merge refused without a rollback plan.")
     p = json.loads(a["payload_json"])
     ref = f"{a['run_id']}/{p['file']}"
-    ex("INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?)",
+    ex("INSERT OR REPLACE INTO entities(id,type,source_ref,payload_json,created_at)"
+       " VALUES(?,?,?,?,?)",
        (sha(ref), "merged_file", ref, cj({"file": p["file"], "source": p["patched_source"]}),
         now_iso()))
     ex("UPDATE approvals SET merged=1 WHERE id=?", (aid,))
@@ -1481,7 +1553,8 @@ def run_pipeline(dataset: dict[str, Any], cfg: dict[str, Any],
     t_run = time.perf_counter()
     if persist:
         seed_entities(dataset)
-        ex("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?)",
+        ex("INSERT INTO runs(run_id,scenario,config_hash,dataset_hash,started_at,"
+           "finished_at,status,summary_json) VALUES(?,?,?,?,?,?,?,?)",
            (run_id, dataset["scenario"], sha(cj(cfg)), dataset["hash"], started,
             None, "running", "{}"))
         audit_append(actor, "run_started", run_id,
@@ -1610,10 +1683,11 @@ def run_pipeline(dataset: dict[str, Any], cfg: dict[str, Any],
     if persist:
         for f in scan["findings"]:
             fid = sha(f"{run_id}|{f['evidence_ref']}|{f['symbol']}")[:16]
-            ex("INSERT OR REPLACE INTO findings VALUES(?,?,?,?,?,?,?,?,?,?)",
+            f_status = "needs_review" if f["guarded"] or f["kind"] == "dynamic" else "ok"
+            ex("INSERT OR REPLACE INTO findings(id,run_id,stage,severity,confidence,"
+               "evidence_json,file,symbol,status) VALUES(?,?,?,?,?,?,?,?,?)",
                (fid, run_id, STAGE_NAMES[0], KB[f["rule_id"]]["severity"],
-                f["confidence"], cj(f), f["file"], f["symbol"],
-                "needs_review" if f["guarded"] or f["kind"] == "dynamic" else "ok"))
+                f["confidence"], cj(f), f["file"], f["symbol"], f_status))
     decided = persist and auto_approve
     run_status = ("failed" if sandbox["after"]["status"] != "passed"
                   else "approved_ready_to_merge" if decided
@@ -1641,19 +1715,35 @@ def run_pipeline(dataset: dict[str, Any], cfg: dict[str, Any],
 
 
 def load_run(run_id: str) -> dict[str, Any] | None:
+    """Load a run; return None for missing or structurally incomplete records."""
     rows = q("SELECT * FROM runs WHERE run_id=?", (run_id,))
     if not rows:
         return None
     r = rows[0]
+    try:
+        summary = json.loads(r["summary_json"])
+    except (ValueError, TypeError):
+        return None
+    required = {"stages", "scan", "sandbox", "plan", "patches", "graph", "trace", "cfg"}
+    if not isinstance(summary, dict) or not required <= set(summary):
+        return None
     return {"run_id": r["run_id"], "status": r["status"], "scenario": r["scenario"],
             "started": r["started_at"], "finished": r["finished_at"],
             "dataset_hash": r["dataset_hash"], "config_hash": r["config_hash"],
-            "summary": json.loads(r["summary_json"])}
+            "summary": summary}
 
 
 def list_runs(revision: int) -> list[dict[str, Any]]:
     return q("SELECT run_id, scenario, status, started_at, finished_at, dataset_hash"
-             " FROM runs ORDER BY started_at DESC, run_id DESC LIMIT 50")
+             " FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 50")
+
+
+def latest_valid_run(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for r in runs:
+        run = load_run(r["run_id"])
+        if run is not None:
+            return run
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -2577,8 +2667,9 @@ def execute_run(dataset: dict[str, Any], cfg: dict[str, Any], demo: bool) -> dic
 # ----------------------------------------------------------------------------
 def page_overview(cfg: dict[str, Any]) -> None:
     runs = list_runs(st.session_state.revision)
-    run = load_run(st.session_state.last_run_id) if st.session_state.last_run_id else (
-        load_run(runs[0]["run_id"]) if runs else None)
+    run = load_run(st.session_state.last_run_id) if st.session_state.last_run_id else None
+    if run is None:
+        run = latest_valid_run(runs)
     if run is None:
         empty_state("No runs yet. Press ▶ Run pipeline in Mission Control, or replay the demo.", "🚀")
         if st.button("🎬 Run demo now", type="primary", disabled=not can(cfg["role"], "run")):
@@ -2684,7 +2775,9 @@ def page_run_viewer(cfg: dict[str, Any]) -> None:
     rid = st.selectbox("Run", ids, index=ids.index(default),
                        format_func=lambda i: f"{i} · {next(r['status'] for r in runs if r['run_id'] == i)}")
     run = load_run(rid)
-    assert run is not None
+    if run is None:
+        st.warning("This run record is incomplete (interrupted session). Choose another run or replay the demo.")
+        return
     s = run["summary"]
     st.markdown(ribbon_html(s["stages"]), unsafe_allow_html=True)
     st.caption(f"Provenance: pipeline v{PIPELINE_VERSION} · KB {s['kb_checksum']} · engine {s['engine']} · "
@@ -3116,19 +3209,20 @@ def page_analytics(cfg: dict[str, Any]) -> None:
                         unsafe_allow_html=True)
     st.divider()
     runs = list_runs(st.session_state.revision)
-    if runs:
-        run = load_run(st.session_state.last_run_id or runs[0]["run_id"])
-        if run:
-            cA, cB = st.columns(2)
-            with cA:
-                chart_block(fig_latency(run), f"latency_{run['run_id']}",
-                            "Budget: < 2000 ms per item; whole-repo stages shown.",
-                            pd.DataFrame(run["summary"]["stages"]))
-            with cB:
-                chart_block(fig_taxonomy(run), f"taxonomy_{run['run_id']}",
-                            "Every needs-review item is categorized, never hidden.")
-            chart_block(fig_conf_hist(run, cfg["threshold"]), f"conf_{run['run_id']}",
-                        "Abstain threshold is a live control in Mission Control.")
+    run = load_run(st.session_state.last_run_id) if st.session_state.last_run_id else None
+    if run is None:
+        run = latest_valid_run(runs)
+    if run:
+        cA, cB = st.columns(2)
+        with cA:
+            chart_block(fig_latency(run), f"latency_{run['run_id']}",
+                        "Budget: < 2000 ms per item; whole-repo stages shown.",
+                        pd.DataFrame(run["summary"]["stages"]))
+        with cB:
+            chart_block(fig_taxonomy(run), f"taxonomy_{run['run_id']}",
+                        "Every needs-review item is categorized, never hidden.")
+        chart_block(fig_conf_hist(run, cfg["threshold"]), f"conf_{run['run_id']}",
+                    "Abstain threshold is a live control in Mission Control.")
     st.divider()
     st.markdown("### Coverage vs accuracy · calibration")
     cov = coverage_table([0.50, 0.65, 0.75, 0.85, 0.95])
@@ -3169,6 +3263,8 @@ def page_analytics(cfg: dict[str, Any]) -> None:
 
 def page_audit(cfg: dict[str, Any]) -> None:
     st.markdown("## Audit & safety")
+    st.caption("Storage: SQLite (WAL) · schema verified at startup · incompatible databases are "
+               "backed up and recreated · interrupted runs are auto-recovered.")
     ok, bad, length, head = audit_verify()
     c1, c2, c3 = st.columns([1, 1, 2])
     if c1.button("🔐 Verify hash chain", type="primary", use_container_width=True):
@@ -3435,7 +3531,8 @@ audit semantics stay identical. SQLite → PostgreSQL is a connection-string cha
         st.markdown("""
 1. **Single file `app.py`** — explicit user requirement overrides the multi-file step plan; step discipline
    lives in this Docs page and the sectioned code.
-2. **sqlite3 stdlib** over SQLAlchemy — zero extra deps, numbered schema embedded, parameterized queries only.
+2. **sqlite3 stdlib** over SQLAlchemy — zero extra deps, explicit column lists on every INSERT,
+   schema verified at startup with automatic backup-and-recreate on drift.
 3. **matplotlib** over plotly — fully offline PNG downloads without kaleido/browser engines.
 4. **L2 = calibrated heuristics, not an LLM** — no keys, no network, honest naming; L3 fallback is visible.
 5. **JS/tree-sitter out of scope** — Python-only synthetic repo keeps the sandbox meaningful offline.
@@ -3490,8 +3587,12 @@ customer code, sandbox policy review, security review. Pricing hypothesis: per-s
 per-migration report; this prototype makes no production accuracy claim.
 
 **Roadmap:** real-repo read-only adapter → richer KB (pandas/numpy) → local LLM explainer (flagged
-generated text) → multi-scenario leaderboard. **Changelog:** v1.0.1 fixed Lab syntax error; hardened
-widget-state transitions, evaluation caching, sandbox parsing and approval flows.
+generated text) → multi-scenario leaderboard.
+
+**Changelog:** v1.0.2 fixed the findings INSERT column mismatch (OperationalError), added startup
+schema verification with automatic backup-and-recreate, interrupted-run recovery, defensive run
+loading, and a graceful static fallback for the live header. v1.0.1 fixed the Lab syntax error and
+hardened widget-state transitions, evaluation caching and approval flows.
         """)
 
 
@@ -3531,7 +3632,11 @@ def render_header(cfg: dict[str, Any]) -> None:
                 unsafe_allow_html=True)
 
         if frag is not None:
-            frag(run_every=2.0)(_live)()
+            try:
+                frag(run_every=2.0)(_live)()
+            except Exception as e:  # graceful degradation to a static header
+                log_event("warning", f"live header fragment unavailable, static fallback: {e}")
+                _live()
         else:
             _live()
     cfg_hash = sha(cj({k: cfg[k] for k in ("threshold", "seed", "noise", "engine", "scenario")}))
@@ -3622,7 +3727,16 @@ def main() -> None:
         st.session_state.nav = st.session_state.pop("_nav_pending")
     if "_seed_pending" in st.session_state:
         st.session_state.seed = st.session_state.pop("_seed_pending")
-    init_infra()
+    try:
+        infra = init_infra()
+    except (OSError, sqlite3.Error) as e:
+        st.error(f"Storage initialization failed: {e}. Check that the app folder is writable, "
+                 "then reload the page.")
+        st.stop()
+    if infra.get("recovered") and not st.session_state.get("_recovery_noticed"):
+        st.session_state["_recovery_noticed"] = True
+        st.info("🧰 A previous database was incompatible or corrupted. It was backed up beside the "
+                "app and a fresh one created automatically — no action needed.")
     cfg = get_cfg()
     render_sidebar(cfg)
     cfg = get_cfg()
